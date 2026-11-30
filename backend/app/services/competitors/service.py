@@ -29,12 +29,14 @@ import asyncio
 import logging
 from datetime import datetime, timezone
 
+import httpx
 from rapidfuzz import fuzz
 from sqlalchemy import text
 
 from app import db
 from app.config import get_settings
 from app.services import data
+from app.services.competitors import web_search
 from app.services.competitors.adapters import ADAPTERS, Adapter, Listing, Location, PlatformResult, unavailable
 
 log = logging.getLogger("priceiq.competitors")
@@ -51,7 +53,7 @@ def location_for(store: dict | None) -> Location:
 
 async def _safe(adapter: Adapter, query: str, location: Location) -> PlatformResult:
     """Run one adapter so that nothing it does can break the other platforms."""
-    budget = get_settings().scrape_timeout_s * 2 + 30      # two attempts + back-off
+    budget = get_settings().scrape_timeout_s  # includes browser queueing and retries
     try:
         return await asyncio.wait_for(adapter.search(query, location), timeout=budget)
     except asyncio.TimeoutError:
@@ -77,6 +79,13 @@ async def search(query: str, store_id: str | None = None) -> dict:
     q = " ".join(query.split())
     loc = location_for(data.store(store_id) if store_id else None)
     results = list(await asyncio.gather(*(_safe(a, q, loc) for a in ADAPTERS.values())))
+    platforms = [r.as_dict() for r in results]
+    missing = [p for p in platforms if p["status"] != "LIVE" and p["key"] in web_search.PRODUCT_SITES]
+    if missing:
+        async with httpx.AsyncClient(timeout=5) as client:
+            matches = await asyncio.gather(*(web_search.lookup(client, p["key"], q) for p in missing))
+        for platform, match in zip(missing, matches):
+            platform["web_search"] = match
     flat = []
     for r in results:
         if r.status == "LIVE":
@@ -89,7 +98,7 @@ async def search(query: str, store_id: str | None = None) -> dict:
         "query": q,
         "fetched_at": datetime.now(timezone.utc).isoformat(),
         "location": {"lat": loc.lat, "lon": loc.lon, "source": loc.source},
-        "platforms": [r.as_dict() for r in results],
+        "platforms": platforms,
         "results": flat,
         "summary": _summary(results),
         "labels": {"LIVE": "Read from the platform during this request, for the store's delivery location",
@@ -99,16 +108,23 @@ async def search(query: str, store_id: str | None = None) -> dict:
     }
 
 
-def _find(listings: list[Listing], external_id: str | None, name: str | None) -> Listing | None:
-    """The linked listing among fresh results: by platform id, else a near-exact name match."""
+def _find(listings: list[Listing], external_id: str | None, name: str | None,
+          pack_size: str | None = None) -> Listing | None:
+    """Match a platform ID, or an unambiguous name and known pack for older links."""
+    if pack_size:
+        def normalize(pack: str) -> str:
+            return "".join(pack.casefold().split())
+
+        listings = [item for item in listings if normalize(item.pack_size or "") == normalize(pack_size)]
     if external_id:
         for l in listings:
             if l.external_id == external_id:
                 return l
+        return None
     if name:
-        best = max(listings, key=lambda l: fuzz.token_set_ratio(l.name.lower(), name.lower()), default=None)
-        if best is not None and fuzz.token_set_ratio(best.name.lower(), name.lower()) >= 95:
-            return best
+        matches = [item for item in listings if item.name.casefold() == name.casefold()]
+        if len(matches) == 1:
+            return matches[0]
     return None
 
 
@@ -147,7 +163,7 @@ async def refresh(store_id: str, product_id: str) -> dict:
         raise LookupError("product not found")
     loc = location_for(product)
     links = db.fetch_all(
-        """select cp.id::text, k.key, cp.external_id, cp.external_name, cp.url
+        """select cp.id::text, k.key, cp.external_id, cp.external_name, cp.pack_size, cp.url
            from competitor_products cp join competitors k on k.id = cp.competitor_id
            where cp.product_id = :p and cp.store_id = :s and k.is_active""", p=product_id, s=store_id)
     by_key = {l["key"]: l for l in links}
@@ -170,7 +186,7 @@ async def refresh(store_id: str, product_id: str) -> dict:
                 candidates[key] = [{**l.__dict__, "match_score": fuzz.token_set_ratio(l.name.lower(), product["name"].lower())} for l in scored]
             outcome.append({"platform": key, "linked": False, "status": res.status, "reason": res.reason})
             continue
-        listing = _find(res.listings, link.get("external_id"), link.get("external_name")) if res.status == "LIVE" else None
+        listing = _find(res.listings, link.get("external_id"), link.get("external_name"), link.get("pack_size")) if res.status == "LIVE" else None
         err = None if listing else (res.reason or "Linked listing not found in the platform's current results")
         try:
             status = _record(link["id"], store_id, listing, err)

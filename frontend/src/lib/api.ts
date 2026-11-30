@@ -206,7 +206,7 @@ export interface ProductCompetitors { product_id: string; product_name: string; 
 export interface CompetitorOverview { products: ProductCompetitors[]; status_counts: Record<string, number>; products_with_market_data: number; products_above_market: number; avg_gap_pct: number | null }
 export interface CompetitorHistory { range: string; sufficient_data: boolean; message?: string; observations: number; points: { time: string; ours: number | null; prices: Record<string, number>; market_avg: number | null; market_low: number | null }[]; volatility_pct: Record<string, number>; competitors: string[] }
 export interface SearchListing { external_id: string | null; name: string; pack_size: string | null; price: number; mrp: number | null; discount_pct: number | null; in_stock: boolean | null; url: string | null; image_url: string | null }
-export interface SearchPlatformResult { key: string; name: string; status: DataStatus; search_url: string; listings: SearchListing[]; reason: string | null; blocked_by?: string | null; fetched_at: string; method: string; attempts?: number; duration_ms?: number | null }
+export interface SearchPlatformResult { key: string; name: string; status: DataStatus; search_url: string; listings: SearchListing[]; reason: string | null; blocked_by?: string | null; fetched_at: string; method: string; attempts?: number; duration_ms?: number | null; web_search?: { google_url: string; items: { title: string; url: string; price: number | null }[] } }
 export interface SearchResponse {
   query: string; fetched_at: string; platforms: SearchPlatformResult[]; cache: { hit: boolean; cached_at?: string };
   location?: { lat: number; lon: number; source: "store" | "default" };

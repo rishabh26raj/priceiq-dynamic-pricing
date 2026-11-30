@@ -54,6 +54,7 @@ class Settings(BaseSettings):
 
     # Competitor fetching
     playwright_enabled: bool = Field(True, alias="PLAYWRIGHT_ENABLED")
+    quickcommerce_api_key: str = Field("", alias="QUICKCOMMERCE_API_KEY", repr=False)
     scrape_timeout_s: float = Field(35.0, alias="SCRAPE_TIMEOUT_S")
     store_lat: float = Field(12.9716, alias="DEFAULT_LAT")
     store_lon: float = Field(77.5946, alias="DEFAULT_LON")

@@ -21,6 +21,7 @@ function SearchInner() {
   async function run(term = q) {
     if (term.trim().length < 2) return;
     setBusy(true);
+    setRes(null);
     setError("");
     try { setRes(await searchCompetitors(storeId, term.trim())); } catch (e) { setError(errorMessage(e)); } finally { setBusy(false); }
   }
@@ -35,7 +36,7 @@ function SearchInner() {
             <input className="input !pl-9" value={q} onChange={(e) => setQ(e.target.value)} placeholder="e.g. amul butter 500g" aria-label="Search term" /></div>
           <button className="btn-primary" disabled={busy || q.trim().length < 2}>{busy ? <Spinner /> : <Search size={15} />} Search</button>
         </form>
-        <p className="mt-2 text-xs text-slate-500">Searches run live (5–30 s, one headless browser session) for this store&apos;s delivery location and are cached for 30 minutes; cached results are labelled CACHED. Platforms that block automated access are shown as UNAVAILABLE with the reason.</p>
+        <p className="mt-2 text-xs text-slate-500">Prices use this store&apos;s delivery location. Successful searches can be cached for 30 minutes. Each platform shows its source or the reason prices are unavailable.</p>
       </Card>
       {error && <div className="mt-4"><Notice tone="danger">{error}</Notice></div>}
       {busy && <div className="mt-6 flex items-center gap-2 text-sm text-slate-500"><Spinner /> Reading platforms…</div>}
@@ -44,7 +45,7 @@ function SearchInner() {
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
             <Tile label="Readable platforms" value={`${res.summary.live_platforms.length} / ${res.platforms.length}`}
               sub={`${res.cache.hit ? "served from cache" : "read just now"}${res.location?.source === "default" ? " · default location (store has no coordinates)" : ""}`} />
-            <Tile label="Listings found" value={res.summary.listings} tone="slate" />
+            <Tile label="Store listings" value={res.summary.listings} tone="slate" />
             <Tile label="Lowest price" value={inr(res.summary.lowest)} tone="green" sub="across all listings — check pack sizes" />
             <Tile label="Average" value={inr(res.summary.average)} tone="cyan" sub="unweighted, all listings" />
           </div>
@@ -52,7 +53,16 @@ function SearchInner() {
             <Card key={p.key} title={p.name} subtitle={`${p.method}${p.status !== "LIVE" && p.reason ? ` — ${p.reason}` : ""}`}
               actions={<div className="flex items-center gap-2"><DataStatusBadge status={res.cache.hit && p.status === "LIVE" ? "CACHED" : p.status} />
                 <a href={p.search_url} target="_blank" rel="noreferrer" className="btn-ghost text-xs">Open on {p.name} <ExternalLink size={12} /></a></div>}>
-              {p.listings.length === 0 ? <EmptyState title={p.blocked_by ? `Automated reading blocked (${p.blocked_by})` : "No prices from this platform"}
+              {p.web_search ? <div className="space-y-3 text-sm">
+                <p className="text-slate-600">{p.web_search.items.length
+                  ? "Bing indexed these retailer pages. Confirm the pack size and price for your delivery address."
+                  : "No matching retailer pages found in the search index."}</p>
+                {p.web_search.items.map(item => <div key={item.url} className="flex items-center justify-between gap-4">
+                  <a href={item.url} target="_blank" rel="noreferrer" className="underline">{item.title}</a>
+                  {item.price !== null && <span className="whitespace-nowrap">Indexed {inr(item.price)}</span>}
+                </div>)}
+                <a href={p.web_search.google_url} target="_blank" rel="noreferrer" className="btn-ghost text-xs">Search Google for {p.name} <ExternalLink size={12} /></a>
+              </div> : p.listings.length === 0 ? <EmptyState title={p.blocked_by ? `Automated reading blocked (${p.blocked_by})` : "No prices from this platform"}
                 message={`${p.reason ?? "No listings found."} Check the price on the platform and record it on the product's Competitors tab — it is then shown as MANUAL VERIFIED.`} /> : (
                 <div className="table-wrap"><table className="data-table">
                   <thead><tr><th>Listing</th><th>Pack</th><th className="text-right">Price</th><th className="text-right">MRP</th><th className="text-right">Discount</th><th>Stock</th><th /></tr></thead>
@@ -63,7 +73,7 @@ function SearchInner() {
                       <td className="num text-right">{pct(l.discount_pct)}</td><td>{l.in_stock === null ? "—" : l.in_stock ? "In stock" : "Out"}</td>
                       <td className="text-right whitespace-nowrap">
                         {l.url && <a href={l.url} target="_blank" rel="noreferrer" className="btn-ghost text-xs" aria-label="Open listing"><ExternalLink size={12} /></a>}
-                        <RoleGate min="STORE_MANAGER"><button className="btn-ghost text-xs" onClick={() => setLinking({ platform: p.key, name: l.name, url: l.url, external_id: l.external_id, pack_size: l.pack_size })}><Link2 size={12} /> Link</button></RoleGate>
+                        <RoleGate min="STORE_MANAGER"><button disabled={!l.url} className="btn-ghost text-xs" onClick={() => setLinking({ platform: p.key, name: l.name, url: l.url, external_id: l.external_id, pack_size: l.pack_size })}><Link2 size={12} /> Link</button></RoleGate>
                       </td>
                     </tr>))}</tbody>
                 </table></div>
@@ -78,7 +88,7 @@ function SearchInner() {
           if (!linking?.url) return;
           try {
             await linkCompetitor(storeId, productId, { competitor_key: linking.platform, url: linking.url, external_name: linking.name, external_id: linking.external_id, pack_size: linking.pack_size });
-            toast("Listing linked and its price recorded");
+            toast("Listing linked");
             setLinking(null);
           } catch (e) { toastError(e); }
         }} />
@@ -108,5 +118,6 @@ function LinkModal({ target, onClose, onLink, defaultProduct }: { target: { plat
 }
 
 export default function LiveSearchPage() {
-  return <Suspense><SearchInner /></Suspense>;
+  const { storeId } = useApp();
+  return <Suspense>{storeId && <SearchInner key={storeId} />}</Suspense>;
 }

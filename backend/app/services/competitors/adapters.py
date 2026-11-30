@@ -35,6 +35,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import logging
+import math
 import re
 import threading
 import time
@@ -51,7 +52,6 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like
       "Chrome/128.0.0.0 Safari/537.36")
 
 PROBE_TTL_S = 30 * 60        # how long a "platform blocks automated access" verdict is reused
-LIVE_TTL_S = 10 * 60         # identical (platform, query, location) reads within this window are reused
 MAX_ATTEMPTS = 2             # one retry for transient failures (timeouts, navigation errors)
 LOCATION_TOLERANCE_DEG = 0.05  # ≈ 5 km: the platform must have served this neighbourhood
 
@@ -61,9 +61,6 @@ class Location:
     lat: float
     lon: float
     source: str = "store"     # "store" = the store's coordinates, "default" = DEFAULT_LAT/LON fallback
-
-    def key(self) -> str:
-        return f"{self.lat:.3f},{self.lon:.3f}"
 
 
 @dataclass
@@ -272,11 +269,7 @@ class BlinkitAdapter(Adapter):
         s = get_settings()
         if not s.playwright_enabled:
             return unavailable(self.key, self.name, url, "Browser automation disabled (PLAYWRIGHT_ENABLED=false)", method)
-        cache_key = f"{self.key}|{query.lower()}|{location.key()}"
-        cached = _results.get(cache_key, LIVE_TTL_S)
-        if cached is not None:
-            return cached
-        timeout_ms = int(s.scrape_timeout_s * 1000)
+        deadline = time.monotonic() + s.scrape_timeout_s
 
         def job(ctx):
             # Tell Blinkit which delivery location we are shopping for — the same
@@ -286,10 +279,24 @@ class BlinkitAdapter(Adapter):
                              for n, v in (("gr_1_lat", f"{location.lat:.6f}"), ("gr_1_lon", f"{location.lon:.6f}"),
                                           ("gr_1_locality", "1"))])
             page = ctx.new_page()
-            first_page = lambda r: "/v1/layout/search" in r.url and "offset=" not in r.url and r.status == 200  # noqa: E731
+
+            def first_page(r):
+                parsed = urllib.parse.urlsplit(r.url)
+                params = urllib.parse.parse_qs(parsed.query)
+                return (parsed.hostname == "blinkit.com" and parsed.path.rstrip("/") == "/v1/layout/search"
+                        and params.get("offset", ["0"]) == ["0"] and r.request.method != "OPTIONS")
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Browser queue exhausted the search budget")
+            timeout_ms = max(1, int(remaining * 1000))
             with page.expect_response(first_page, timeout=timeout_ms) as info:
-                page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+                nav = page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+                if nav and (nav.status >= 400 or nav.status == 202):
+                    raise PlatformHTTPError(nav.status)
             resp = info.value
+            if resp.status != 200:
+                raise PlatformHTTPError(resp.status)
             hdr = resp.request.headers
             return resp.json(), hdr.get("lat"), hdr.get("lon")
 
@@ -299,7 +306,12 @@ class BlinkitAdapter(Adapter):
             res.attempts = attempt
             try:
                 fut = browser().run(job, location)
-                payload, served_lat, served_lon = await asyncio.wait_for(asyncio.wrap_future(fut), timeout=s.scrape_timeout_s + 10)
+                payload, served_lat, served_lon = await asyncio.wait_for(asyncio.wrap_future(fut), deadline - time.monotonic())
+            except PlatformHTTPError as exc:
+                res.blocked_by, res.reason = ProbeAdapter.classify(exc.status, {}, "")
+                if res.blocked_by or attempt == MAX_ATTEMPTS:
+                    break
+                continue
             except ModuleNotFoundError:
                 res.reason = "Playwright is not installed (pip install playwright && python -m playwright install chromium)"
                 break
@@ -307,6 +319,9 @@ class BlinkitAdapter(Adapter):
                 res.reason = "Browser automation needs a subprocess-capable event loop (run uvicorn without --reload on Windows)"
                 break
             except Exception as exc:
+                if "Executable doesn't exist" in str(exc):
+                    res.reason = "Chromium is missing. Run python -m playwright install chromium in the backend environment."
+                    break
                 # Timeouts and navigation errors are usually transient: retry once with a fresh context.
                 kind = "timed out" if "Timeout" in type(exc).__name__ else f"failed ({type(exc).__name__})"
                 res.reason = f"Reading Blinkit {kind} after {attempt} attempt(s)"
@@ -330,9 +345,13 @@ class BlinkitAdapter(Adapter):
                 res.reason = "No products found for this query at the store's location"
             break
         res.duration_ms = int((time.time() - started) * 1000)
-        if res.status == "LIVE":
-            _results.put(cache_key, res)
         return res
+
+
+class PlatformHTTPError(Exception):
+    def __init__(self, status: int):
+        self.status = status
+        super().__init__(f"Platform returned HTTP {status}")
 
 
 class ProbeAdapter(Adapter):
@@ -359,11 +378,13 @@ class ProbeAdapter(Adapter):
             return "bot protection", f"Blocked by the platform's bot protection (HTTP {status})"
         if status >= 500:
             return None, f"The platform returned a server error (HTTP {status})"
-        return None, (f"Prices are rendered client-side for a logged-in delivery location (HTTP {status}); "
-                      "no supported data feed for this platform yet")
+        return None, f"The website did not provide readable location-specific prices (HTTP {status})"
 
     async def search(self, query: str, location: Location) -> PlatformResult:
         url = self.search_url(query)
+        api_key = get_settings().quickcommerce_api_key
+        if api_key:
+            return await self.feed_search(query, location, api_key)
         cached = _results.get(f"{self.key}|probe", PROBE_TTL_S)
         if cached is not None:
             # Same verdict, but point the deep link at this query for manual checks.
@@ -385,6 +406,65 @@ class ProbeAdapter(Adapter):
         if res.blocked_by:                      # only cache definite refusals, not transient network errors
             _results.put(f"{self.key}|probe", res)
         return res
+
+    async def feed_search(self, query: str, location: Location, api_key: str) -> PlatformResult:
+        platform = {"bigbasket": "BigBasket", "zepto": "Zepto", "instamart": "Swiggy"}[self.key]
+        res = unavailable(self.key, self.name, self.search_url(query), "Feed returned no usable prices", "QuickCommerce API")
+        res.location = asdict(location)
+        try:
+            async with httpx.AsyncClient(timeout=get_settings().scrape_timeout_s) as client:
+                response = await client.get("https://api.quickcommerceapi.com/v1/search",
+                                            headers={"X-API-Key": api_key},
+                                            params={"platform": platform, "q": query, "lat": location.lat, "lon": location.lon})
+            response.raise_for_status()
+            payload = response.json()
+            data = payload["data"]
+            if (payload.get("status") != "success" or data["platform"] != platform
+                    or not abs(float(data["lat"]) - location.lat) <= LOCATION_TOLERANCE_DEG
+                    or not abs(float(data["lon"]) - location.lon) <= LOCATION_TOLERANCE_DEG):
+                res.reason = "Feed did not confirm the requested platform and delivery location"
+                return res
+            res.listings = self.feed_listings(data["products"])
+            if res.listings:
+                res.status, res.reason = "LIVE", None
+        except httpx.HTTPStatusError as exc:
+            res.reason = f"QuickCommerce API returned HTTP {exc.response.status_code}"
+        except httpx.RequestError:
+            res.reason = "Could not reach QuickCommerce API"
+        except (TypeError, KeyError, ValueError):
+            res.reason = "QuickCommerce API returned an unreadable search response"
+        return res
+
+    @staticmethod
+    def feed_listings(products):
+        def amount(value):
+            try:
+                n = float(value)
+            except (ValueError, TypeError):
+                return None
+            return n if not isinstance(value, bool) and math.isfinite(n) and n > 0 else None
+
+        listings = []
+        seen = set()
+        for p in products:
+            if not isinstance(p, dict) or p.get("currency", "INR") != "INR":
+                continue
+            name, price = p.get("name"), amount(p.get("offer_price"))
+            if not isinstance(name, str) or not name.strip() or price is None:
+                continue
+            pid = str(p["id"]) if p.get("id") else None
+            pack = p.get("quantity") if isinstance(p.get("quantity"), str) else None
+            key = (pid, name, pack)
+            if key in seen:
+                continue
+            seen.add(key)
+            mrp = amount(p.get("mrp"))
+            mrp = mrp if mrp and mrp >= price else None
+            url = p.get("deeplink")
+            listings.append(Listing(pid, name, pack, price, mrp, round((1 - price / mrp) * 100, 1) if mrp else None,
+                                    p.get("available") if isinstance(p.get("available"), bool) else None,
+                                    url if isinstance(url, str) and url.startswith("https://") else None))
+        return listings
 
 
 class BigBasketAdapter(ProbeAdapter):

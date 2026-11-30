@@ -578,7 +578,7 @@ func (s *Service) SearchCompetitors(ctx context.Context, storeID, query string) 
 		return nil, utils.BadRequest("query must be 2–120 characters")
 	}
 	// Prices depend on the delivery location, so results are cached per store.
-	key := "cs:" + storeID + ":" + q
+	key := "cs:v3:" + storeID + ":" + q
 	var cached map[string]any
 	if clients.GetJSON(ctx, s.Cache, key, &cached) {
 		if results, ok := cached["results"].([]any); ok {
@@ -596,7 +596,11 @@ func (s *Service) SearchCompetitors(ctx context.Context, storeID, query string) 
 		return nil, aiErr(err)
 	}
 	out["cache"] = map[string]any{"hit": false}
-	clients.SetJSON(ctx, s.Cache, key, out, 30*time.Minute)
+	if summary, ok := out["summary"].(map[string]any); ok {
+		if count, _ := summary["listings"].(float64); count > 0 {
+			clients.SetJSON(ctx, s.Cache, key, out, 30*time.Minute)
+		}
+	}
 	return out, nil
 }
 

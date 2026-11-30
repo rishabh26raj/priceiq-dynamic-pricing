@@ -287,7 +287,11 @@ simulation, not a real store.
 
 ## Competitor intelligence
 
-| Platform | Status (verified 2 Oct 2026) | How |
+Interactive search works without a feed key. If a retailer has no store-specific result, PriceIQ searches Bing's public RSS results for matching retailer product pages. The UI shows the product link and any explicit indexed sale price, plus a Google search link. Store price summaries and automatic refreshes use verified store observations only.
+
+Zepto, Swiggy Instamart and BigBasket can also be read through a location-specific feed. Set `QUICKCOMMERCE_API_KEY` in `backend/.env` and restart the Python service to enable it. Searches and background refreshes then send the product term and store coordinates to the provider and can consume credits per platform. Blinkit continues to use Chromium. [QuickCommerce API documentation](https://quickcommerceapi.com/docs)
+
+| Platform | Direct website access | How |
 |---|---|---|
 | **Blinkit** | **LIVE** | Ordinary headless Chromium loads the search page for the **store's delivery location** and reads the page's own JSON. One retry on timeouts; results rejected if the platform served another location. |
 | **Zepto** | **UNAVAILABLE** | Responds with an AWS WAF bot challenge. |
@@ -557,7 +561,7 @@ Not verified: Supabase Auth sign-in (see Limitations), Redis, SMTP.
 
 ## Limitations
 
-* Three of four competitor platforms block automated access; they rely on manual entry. Blinkit's page format can change.
+* Direct website access depends on each retailer. Zepto, Instamart and BigBasket support the optional metered feed or manual entry. Blinkit's page format can change.
 * The demo dataset is synthetic and static; a model trained on it has only learned the simulation.
 * Weather is shown for planning but is not a model input (no historical weather linked to sales).
 * One year of history means every festival is observed once — never high-confidence evidence.
